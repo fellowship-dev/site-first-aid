@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "site-first-aid"
+version = "0.1.0"
+description = "Read-only checks for a website that shows an error or may have been hacked"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Max F. Findel" }]
+dependencies = []
+
+[project.scripts]
+site-first-aid = "site_first_aid.cli:main"
+
+[tool.setuptools]
+packages = ["site_first_aid"]
