@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/fellowship-dev/site-first-aid/actions/workflows/tests.yml/badge.svg)](https://github.com/fellowship-dev/site-first-aid/actions/workflows/tests.yml)
 
-Your WordPress or PHP site shows an error, or you think it was hacked. This command-line tool looks and tells you, in plain words, what is wrong, where, and what to do next. It only reads: it never changes the site.
+Your WordPress or PHP site shows an error, or you think it was hacked. This command-line tool checks it for known faults and signs of a break-in. For each finding it says in plain words what is wrong, where, and what to do next. It only reads: it never changes the site.
 
 ```text
 $ python3 -m site_first_aid inside demo/site --php 7.4 --checksums demo/checksums.json
@@ -22,14 +22,14 @@ That is one finding from the invented demo site. [Full reports](#full-example-re
 | Command | Give it | It finds |
 |---|---|---|
 | `outside` | the public address of a site, any system | error text (also when the server answers "200 OK"), blank pages, certificate problems, forwards that loop, differences between http, https, www and no www, files loaded without encryption |
-| `inside` | a WordPress folder, on the server or a copy | the last fatal error and the plugin or theme behind it, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, a plain HTML page in front of WordPress, PHP in uploads, recently changed files |
+| `inside` | a WordPress folder, on the server or a copy | the last fatal error and the plugin or theme it points to, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, a plain HTML page in front of WordPress, PHP in uploads, recently changed files |
 | `links` | saved pages or a WordPress database dump | every link to another site, hidden ones first, and the place it sits in. For a dump also site title, home page, administrators and scheduled tasks |
 
 **Check only sites you own or have permission to check.** See [Safety](#safety).
 
 ## Use
 
-You need Python 3.9 or newer. There is nothing else to install.
+You need Python 3.9 or newer, and nothing else. If the web server has no Python or no command line, download a copy of the site and run `inside` on your own computer.
 
 ```sh
 git clone https://github.com/fellowship-dev/site-first-aid
@@ -59,6 +59,7 @@ The demo has stand-in core files, so it brings its own checksum list. For a real
 - **A clean report is not proof of a clean site.** The tool does not see content shown only to search engines, scripts that run in the browser, encoded text, tasks in the hosting panel, or how someone got in. Each report ends with what it did not check.
 - **It repairs nothing.** You get a next step, and you decide.
 - **`inside` reads WordPress only.** For other PHP sites use `outside`. `links` also reads any saved HTML page.
+- **It is new.** The tests use invented sites. The one real WordPress it was checked against is the untouched 7.2 package, where it reported no problem. Windows is untested.
 - **WordPress error pages are recognised in English and Spanish.** PHP errors are recognised in English.
 - **The plugin named in an error is where PHP stopped.** That is usually the cause, not always.
 
