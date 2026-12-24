@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,9 +8,13 @@ version = "0.1.0"
 description = "Read-only checks for a website that shows an error or may have been hacked"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Max F. Findel" }]
 dependencies = []
+
+[project.urls]
+Source = "https://github.com/fellowship-dev/site-first-aid"
 
 [project.scripts]
 site-first-aid = "site_first_aid.cli:main"

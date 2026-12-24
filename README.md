@@ -1,19 +1,39 @@
 # site-first-aid
 
-Three read-only checks for a website that shows an error or may have been hacked. The report says what is wrong, where, and what to do next, in plain words. Add `--json` for the full result as data.
+[![Tests](https://github.com/fellowship-dev/site-first-aid/actions/workflows/tests.yml/badge.svg)](https://github.com/fellowship-dev/site-first-aid/actions/workflows/tests.yml)
 
-| Command | Looks at | Finds |
+Your WordPress or PHP site shows an error, or you think it was hacked. This command-line tool looks and tells you, in plain words, what is wrong, where, and what to do next. It only reads: it never changes the site.
+
+```text
+$ python3 -m site_first_aid inside demo/site --php 7.4 --checksums demo/checksums.json
+
+PROBLEM  The last fatal error comes from the plugin "Demo Bookings" 3.2.0
+         The code uses array_is_list(), which exists only from PHP 8.1 on. It
+         needs PHP 8.1 or newer and the site runs 7.4. Logged 2026-12-24 19:25
+         UTC in debug.log, 1 time(s).
+         - Uncaught Error: Call to undefined function array_is_list()
+         - wp-content/plugins/demo-bookings/demo-bookings.php, line 27
+         Next: Choose PHP 8.1 or newer in the hosting panel, or go back to an
+         older version of the plugin.
+```
+
+That is one finding from the invented demo site. [Full reports](#full-example-reports) are below.
+
+| Command | Give it | It finds |
 |---|---|---|
-| `outside` | one public address of your site | error text (also when the server answers "200 OK"), blank pages, certificate end date and name, forwards, differences between http, https, www and no www, files loaded without encryption, what the page says it is made with |
-| `inside` | a WordPress folder | the last fatal error and the plugin or theme behind it, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, a plain HTML page in front of WordPress, PHP in uploads, recently changed files |
-| `links` | saved pages or a database dump | every link to another site, hidden ones first, and the place it sits in. For a dump also site title, home page, administrators and scheduled tasks |
+| `outside` | the public address of a site, any system | error text (also when the server answers "200 OK"), blank pages, certificate problems, forwards that loop, differences between http, https, www and no www, files loaded without encryption |
+| `inside` | a WordPress folder, on the server or a copy | the last fatal error and the plugin or theme behind it, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, a plain HTML page in front of WordPress, PHP in uploads, recently changed files |
+| `links` | saved pages or a WordPress database dump | every link to another site, hidden ones first, and the place it sits in. For a dump also site title, home page, administrators and scheduled tasks |
 
-Needs Python 3.9 or newer and nothing else.
+**Check only sites you own or have permission to check.** See [Safety](#safety).
 
 ## Use
 
+You need Python 3.9 or newer. There is nothing else to install.
+
 ```sh
-git clone https://github.com/fellowship-dev/site-first-aid && cd site-first-aid
+git clone https://github.com/fellowship-dev/site-first-aid
+cd site-first-aid
 
 python3 -m site_first_aid outside https://your-site.example
 python3 -m site_first_aid inside /path/to/public_html --php 8.3
@@ -21,15 +41,42 @@ python3 -m site_first_aid links home.html contact.html --own your-site.example
 python3 -m site_first_aid links database.sql.gz
 ```
 
-`--php` is the version shown in your hosting panel. The command line of a server often runs another one, so the tool does not guess. `python3 -m site_first_aid inside --help` lists the other options.
+`--php` is the version shown in your hosting panel. The command line of a server often runs another one, so the tool does not guess. Without it, `inside` skips the PHP version check. `python3 -m site_first_aid inside --help` lists the other options.
 
-Exit code: 0 no problem found, 1 problem found, 2 the check could not run.
+Add `--json` to any command for the full result as data. Exit code: 0 no problem found, 1 problem found, 2 the check could not run.
 
-## What it looks like
+### Try it on the demo site
 
-All output below comes from an invented site. Build it yourself with `python3 examples/make_demo.py demo`.
+```sh
+python3 examples/make_demo.py demo
+python3 -m site_first_aid inside demo/site --php 7.4 --checksums demo/checksums.json
+```
 
-### Outside
+The demo has stand-in core files, so it brings its own checksum list. For a real site leave `--checksums` out.
+
+## Limits
+
+- **A clean report is not proof of a clean site.** The tool does not see content shown only to search engines, scripts that run in the browser, encoded text, tasks in the hosting panel, or how someone got in. Each report ends with what it did not check.
+- **It repairs nothing.** You get a next step, and you decide.
+- **`inside` reads WordPress only.** For other PHP sites use `outside`. `links` also reads any saved HTML page.
+- **WordPress error pages are recognised in English and Spanish.** PHP errors are recognised in English.
+- **The plugin named in an error is where PHP stopped.** That is usually the cause, not always.
+
+## Safety
+
+- Use it on sites you own or are asked to look after. A public address is not permission.
+- It never changes, deletes, runs or uploads files. `outside` sends only GET requests, for up to four spellings of the address plus their forwards, and opens extra connections to read the certificates.
+- `inside` contacts one server, `api.wordpress.org`, and sends the WordPress version and language. `--offline` stops that. `links` contacts nobody.
+- Stack traces and database passwords are left out of the report. It does contain file names, error messages, links and administrator names, so read it before you share it.
+- Keep database dumps and logs out of public folders, and delete copies you no longer need.
+- Make a backup of files and database before you follow a "Next" step.
+
+## Full example reports
+
+All of it comes from the invented demo site above.
+
+<details>
+<summary>outside: a page that shows an error and answers 200</summary>
 
 The demo page prints an error and still answers 200. Serve it first with `python3 -m http.server 8765 --bind 127.0.0.1 -d demo/broken`.
 
@@ -66,7 +113,10 @@ Not checked
   - What only search engines see, and what scripts add in the browser.
 ```
 
-### Inside
+</details>
+
+<details>
+<summary>inside: a WordPress folder with a fatal error, a changed core file and PHP in uploads</summary>
 
 ```text
 $ python3 -m site_first_aid inside demo/site --php 7.4 --checksums demo/checksums.json
@@ -129,9 +179,10 @@ Not checked
   - Scheduled tasks in the hosting panel.
 ```
 
-The demo has stand-in core files, so it brings its own checksum list. For a real site leave `--checksums` out.
+</details>
 
-### Links in a page
+<details>
+<summary>links: hidden links in a saved page</summary>
 
 ```text
 $ python3 -m site_first_aid links demo/page.html
@@ -172,7 +223,10 @@ Not checked
     the feed and a page that does not exist.
 ```
 
-### Links in a database dump
+</details>
+
+<details>
+<summary>links: hidden links, a changed title and an unknown administrator in a database dump</summary>
 
 ```text
 $ python3 -m site_first_aid links demo/dump.sql
@@ -227,6 +281,8 @@ Not checked
   - Theme and plugin files, and text stored encoded (base64 or compressed).
 ```
 
+</details>
+
 ## Why it checks this way
 
 - **All outside links, not only `display:none`.** Links are also hidden with `left:-9999px`, `height:0` or a class. WordPress can remove the hiding style and keep the link, and then it looks like a normal one.
@@ -234,33 +290,14 @@ Not checked
 - **Core checksums do not cover themes and plugins.** Download the official copy of the same version and pass it with `--clean-copy path/to/theme-name`. Differences can be your own edits, so read them first.
 - **An error text counts even with status 200.** WordPress can fail halfway through a page that has already started.
 
-## Safety
-
-- Use it on sites you own or are asked to look after.
-- It never changes, deletes, runs or uploads anything. `outside` sends only GET requests: up to four spellings of the address, plus their forwards.
-- `inside` contacts one server, `api.wordpress.org`, and sends the WordPress version and language. `--offline` stops that. `links` contacts nobody.
-- Stack traces and database passwords are left out of the report. It does contain file names, error messages, links and administrator names, so read it before you share it.
-- Keep database dumps and logs out of public folders, and delete copies you no longer need.
-- Make a backup of files and database before you follow a "Next" step.
-
-## Limits
-
-A clean report is not proof of a clean site. The tool does not see content shown only to search engines, scripts that run in the browser, encoded text, tasks in the hosting panel, or how someone got in. Each report ends with what it did not check.
-
-A plugin named in an error is where PHP stopped. That is usually the cause, not always.
-
-## Tests
+## Tests and contributions
 
 ```sh
 python3 -m unittest
 ```
 
-The tests use invented sites and a local server. They need no internet.
+The tests use invented sites and a local server. They need no internet. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a wrong diagnosis or add an error text, and how to report a security problem privately.
 
-## Need it fixed?
+## Who made this
 
-[Eon Foundry](https://eonfoundry.dev) repairs websites for a fixed price.
-
-## Licence
-
-MIT, Max F. Findel.
+Max F. Findel at [Eon Foundry](https://eonfoundry.dev), which maintains and upgrades existing websites and applications. [MIT licence](LICENSE).
