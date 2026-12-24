@@ -6,15 +6,16 @@ and leave the link, so a search for "display:none" alone misses real cases.
 import gzip
 import html
 import re
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .markup import Parser, ascii_host
 from .report import INFO, LOOK, OK, PROBLEM, Report, clean
 
 VOID = set("area base br col embed hr img input link meta source track wbr".split())
 WIDELY_USED = set("""facebook.com instagram.com x.com twitter.com youtube.com youtu.be linkedin.com
-    pinterest.com tiktok.com wa.me google.com maps.google.com fonts.googleapis.com fonts.gstatic.com
+    pinterest.com tiktok.com threads.net vimeo.com wa.me api.whatsapp.com t.me maps.app.goo.gl
+    google.com maps.google.com fonts.googleapis.com fonts.gstatic.com
     googletagmanager.com google-analytics.com gravatar.com secure.gravatar.com wordpress.org
     gmpg.org w3.org schema.org tripadvisor.com booking.com""".split())
 
@@ -74,9 +75,18 @@ def _hiding_selectors(markup):
 
 # ---------- HTML ----------
 
-class _Scanner(HTMLParser):
+# Elements a browser closes by itself when one of these starts.
+CLOSED_BY = {"li": {"li"}, "option": {"option"}, "td": {"td", "th", "tr"}, "th": {"td", "th", "tr"}, "tr": {"tr"},
+             "dt": {"dt", "dd"}, "dd": {"dt", "dd"},
+             "p": set("""address article aside blockquote div dl fieldset footer form h1 h2 h3 h4 h5 h6 header hr main nav
+                 ol p pre section table ul""".split())}
+BARRIERS = {"ul", "ol", "table", "select", "dl", "div", "section", "button"}
+PICTURES = {"img", "svg", "i", "picture", "video", "canvas", "object", "input", "button", "iframe"}
+
+
+class _Scanner(Parser):
     def __init__(self, selectors=()):
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.selectors, self.stack, self.links = selectors, [], []
         self.open_link, self.canonical = None, None
 
@@ -96,13 +106,24 @@ class _Scanner(HTMLParser):
         self.links.append({"kind": kind, "url": (url or "").strip(), "text": "", "hidden": why, "image": False})
         return self.links[-1]
 
+    def _close_implied(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            name = self.stack[i][0]
+            if name in BARRIERS:
+                return
+            if tag in CLOSED_BY.get(name, ()):
+                del self.stack[i:]
+
     def handle_starttag(self, tag, attrs):
         attrs = {k: v or "" for k, v in reversed(attrs)}
+        self._close_implied(tag)
         why = self._why(tag, attrs)
         inherited = [r for _, reasons in self.stack for r in reasons]
         everything = list(dict.fromkeys(inherited + why))
         if tag in ("a", "area") and attrs.get("href"):
             link = self._add("link", attrs["href"], everything)
+            # An icon or a spoken label is something to click, even without text.
+            link["image"] = bool(attrs.get("aria-label") or attrs.get("title"))
             if tag == "a":
                 self.open_link = link
         elif tag in ("script", "iframe", "embed") and attrs.get("src"):
@@ -115,7 +136,7 @@ class _Scanner(HTMLParser):
                 self._add("automatic forward", m.group(1), [])
         elif tag == "link" and attrs.get("rel", "").lower() == "canonical":
             self.canonical = attrs.get("href")
-        elif tag in ("img", "svg") and self.open_link:
+        elif self.open_link and (tag in PICTURES or (tag in ("span", "div", "em") and (attrs.get("class") or attrs.get("style")))):
             self.open_link["image"] = True
         if tag not in VOID:
             self.stack.append((tag, why))
@@ -144,7 +165,7 @@ class _Scanner(HTMLParser):
 def host_of(url):
     try:
         parts = urlsplit("http:" + url if url.startswith("//") else url)
-        host = (parts.hostname or "").rstrip(".").lower()
+        host = ascii_host((parts.hostname or "").rstrip(".").lower())
         return host if parts.scheme.lower() in ("http", "https") else ""
     except ValueError:
         return ""
@@ -243,18 +264,19 @@ def _place(table, row):
 
 
 def scan_dump(lines):
+    # One database can hold several sites, each with its own table prefix.
     links, facts = [], {"options": {}, "titles": {}, "admins": set(), "logins": {}, "rows": 0}
     for table, row in dump_rows(lines):
         facts["rows"] += 1
         name = row.get("option_name")
-        if name in ("siteurl", "home", "blogname", "show_on_front", "page_on_front", "cron"):
-            facts["options"][name] = row.get("option_value", "")
+        if table.endswith("options") and name in ("siteurl", "home", "blogname", "show_on_front", "page_on_front", "cron"):
+            facts["options"].setdefault(table[:-7], {})[name] = row.get("option_value", "")
         if table.endswith("posts") and "ID" in row:
-            facts["titles"][row["ID"]] = row.get("post_title", "")
+            facts["titles"][table[:-5], row["ID"]] = row.get("post_title", "")
         if table.endswith("users") and "user_login" in row:
-            facts["logins"][row.get("ID")] = row["user_login"]
+            facts["logins"][table[:-5], row.get("ID")] = row["user_login"]
         if row.get("meta_key", "").endswith("capabilities") and '"administrator"' in row.get("meta_value", ""):
-            facts["admins"].add(row.get("user_id"))
+            facts["admins"].add((table[:-8] if table.endswith("usermeta") else "", row.get("user_id")))
         for column, value in row.items():
             if "//" not in value.replace("\\/", "/") or column == "guid":
                 continue
@@ -280,10 +302,14 @@ def _open(path):
 
 
 def _is_dump(path):
+    with _open(path) as f:
+        start = f.read(20000)
+    if "\0" in start or start.startswith("PK\x03\x04"):
+        raise ValueError(f"{path} is not a readable page or dump. Unpack it first; .gz works as it is, "
+                         "and dumps must be saved as UTF-8")
     if path.name.lower().endswith((".sql", ".sql.gz")):
         return True
-    with _open(path) as f:
-        return bool(re.search(r"^(CREATE TABLE|INSERT INTO|-- (MySQL|MariaDB|phpMyAdmin))", f.read(20000), re.M))
+    return bool(re.search(r"^(CREATE TABLE|INSERT INTO|-- (MySQL|MariaDB|phpMyAdmin))", start, re.M))
 
 
 def _domain(value):
@@ -308,22 +334,25 @@ def _describe(link):
 
 
 def _dump_facts(report, facts):
-    options = facts["options"]
-    if options:
+    several = len(facts["options"]) > 1
+    for prefix, options in facts["options"].items():
         front = options.get("page_on_front", "0")
         items = [f"{label}: {options[key]}" for key, label in
                  (("blogname", "Site title"), ("home", "Address"), ("siteurl", "WordPress address")) if key in options]
         if options.get("show_on_front") == "page":
-            items.append(f"Home page: page {front}, \"{facts['titles'].get(front, 'not found in this dump')}\"")
+            items.append(f"Home page: page {front}, \"{facts['titles'].get((prefix, front), 'not found in this dump')}\"")
         elif "show_on_front" in options:
             items.append("Home page: latest posts")
-        report.add(INFO, "settings", "Read these settings and check that they are yours", items=items,
+        report.add(INFO, "settings", "Read these settings and check that they are yours" +
+                   (f" (tables {prefix}...)" if several else ""), items=items,
                    detail="A replaced home page often shows up here: another title, or another page number.")
     if facts["admins"]:
         report.add(INFO, "administrators", f"{len(facts['admins'])} administrator account(s)",
                    "Ask who each one is. An account nobody knows needs attention.",
-                   items=sorted(facts["logins"].get(i, f"user {i}") for i in facts["admins"]))
-    hooks = set(re.findall(r's:\d+:"([^"]+)";a:\d+:\{s:32:"[0-9a-f]{32}"', options.get("cron", "")))
+                   items=sorted(facts["logins"].get(i, f"user {i[1]}") + (f" (tables {i[0]}...)" if several else "")
+                                for i in facts["admins"]))
+    hooks = {h for options in facts["options"].values()
+             for h in re.findall(r's:\d+:"([^"]+)";a:\d+:\{s:32:"[0-9a-f]{32}"', options.get("cron", ""))}
     foreign = sorted(h for h in hooks if not h.startswith(("wp_", "recovery_mode_", "delete_expired_transients")))
     if foreign:
         report.add(INFO, "tasks", "Scheduled tasks that do not come from WordPress itself",
@@ -339,7 +368,7 @@ def check(paths, own=(), allow=()):
             with _open(path) as f:
                 found, facts = scan_dump(f)
             dumps.append(facts)
-            guessed |= {_domain(facts["options"].get(k, "")) for k in ("home", "siteurl")}
+            guessed |= {_domain(o.get(k, "")) for o in facts["options"].values() for k in ("home", "siteurl")}
             if not facts["rows"]:
                 report.add(LOOK, "empty_dump", f"No table rows found in {path.name}",
                            "Export the database again with its data, in SQL format.")
@@ -350,12 +379,19 @@ def check(paths, own=(), allow=()):
                 link["where"], link["waiting_comment"] = path.name, False
             guessed.add(_domain(canonical or ""))
         links += found
+    guessed -= {""}
+    foreign = sorted(g for g in guessed if own and not _belongs(g, own))
+    if foreign:
+        report.add(LOOK, "own_address_foreign", "The site names another domain as its own: " + ", ".join(foreign),
+                   "It stands in the canonical tag of the page, or in home or siteurl of the database. Fine for a test copy or "
+                   "a second domain. If you do not know it, someone changed it.")
     if not own:
-        own = guessed - {""}
-        report.add(INFO if own else LOOK, "own_domain",
+        own = guessed
+        report.add(LOOK if len(own) != 1 else INFO, "own_domain",
                    "Own domain read from the file: " + ", ".join(sorted(own)) if own
                    else "Your own domain is unknown, so every link counts as outside",
-                   next_step="Run again with --own yourdomain.example to be exact.")
+                   "If that is not your domain, someone changed it, and links to it are missing below." if own else "",
+                   "Run again with --own yourdomain.example to be exact.")
     allowed = {_domain(a) for a in allow} - {""}
     outside = [x for x in links if not _belongs(x["host"], own | allowed)]
     waiting = [x for x in outside if x["waiting_comment"]]
@@ -369,15 +405,16 @@ def check(paths, own=(), allow=()):
     strange = [x for x in hidden if not common(x)]
     if strange:
         report.add(PROBLEM, "hidden_links", f"{len(strange)} outside link(s) that visitors cannot see",
-                   "Search engines can still read them. This is how link spam is usually placed.",
-                   "Do not only delete these. Something put them there: check administrators, scheduled tasks, "
+                   "Search engines can still read them. This is how link spam is usually placed. Closed menus, pop-ups and "
+                   "animations hide links too, so look at the names first.",
+                   "If they are spam, do not only delete them. Something put them there: check administrators, scheduled tasks, "
                    "plugins and theme files, or they can come back.", [_describe(x) for x in strange])
     if len(hidden) > len(strange):
         report.add(INFO, "hidden_common", "Hidden links to widely used services",
                    "Often a closed menu or a share button.", items=[_describe(x) for x in hidden if common(x)])
     groups = {}
     for link in outside:
-        if link not in strange and not (link["hidden"] and common(link)):
+        if not link["hidden"]:
             groups.setdefault(link["host"], []).append(link)
     unknown = {h: v for h, v in groups.items() if not common(v[0])}
     if unknown:

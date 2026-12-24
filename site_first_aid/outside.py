@@ -5,10 +5,11 @@ import ipaddress
 import re
 import socket
 import ssl
-from html.parser import HTMLParser
+import zlib
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from . import __version__, tls
+from .markup import Parser, ascii_host
 from .report import INFO, LOOK, OK, PROBLEM, Report, clean
 from .symptoms import FATAL, MESSAGES, PHP_ERROR
 
@@ -94,6 +95,28 @@ def report_certificate(report, host, cert, now):
 
 # ---------- pages ----------
 
+def _unpack(body, encoding):
+    """Some servers compress without being asked."""
+    if encoding.strip().lower() not in ("gzip", "x-gzip", "deflate"):
+        return body
+    for bits in (47, -15):                  # gzip or zlib, then bare deflate
+        try:
+            return zlib.decompressobj(bits).decompress(body, MAX_BODY)
+        except zlib.error:
+            continue
+    return body
+
+
+def _decode(body, charset):
+    if not charset:
+        m = re.search(rb"<meta[^>]+charset\s*=\s*[\"']?([\w-]+)", body[:4096], re.I)
+        charset = m.group(1).decode("ascii", "replace") if m else "utf-8"
+    try:
+        return body.decode(charset, "replace")
+    except (LookupError, ValueError):
+        return body.decode("utf-8", "replace")
+
+
 def fetch(url, timeout=15, cookies=""):
     parts = urlsplit(url)
     host = parts.hostname.encode("idna").decode("ascii")
@@ -113,11 +136,8 @@ def fetch(url, timeout=15, cookies=""):
             body = answer.read(MAX_BODY)
         except http.client.IncompleteRead as e:
             body = e.partial
-        charset = answer.headers.get_content_charset() or "utf-8"
-        try:
-            text = body.decode(charset, "replace")
-        except LookupError:
-            text = body.decode("utf-8", "replace")
+        body = _unpack(body, answer.headers.get("Content-Encoding", ""))
+        text = _decode(body, answer.headers.get_content_charset())
         return {"url": url, "status": answer.status, "headers": answer.headers, "body": text, "error": ""}
     finally:
         conn.close()
@@ -130,13 +150,14 @@ def follow(url, timeout=15):
         host = urlsplit(url).hostname
         cookies = "; ".join(f"{k}={v}" for k, v in jar.get(host, {}).items())
         if (url, cookies) in seen or len(steps) >= MAX_HOPS:
-            steps[-1]["error"] = "the forwards never end"
+            steps[-1].update(error="the forwards never end", loop=True)
             return steps
         seen.add((url, cookies))
         try:
             step = fetch(url, timeout, cookies)
         except (OSError, http.client.HTTPException, UnicodeError, ValueError) as e:
-            step = {"url": url, "status": 0, "headers": {}, "body": "", "error": clean(e) or type(e).__name__}
+            step = {"url": url, "status": 0, "headers": {}, "body": "", "error": clean(e) or type(e).__name__,
+                    "no_name": isinstance(e, socket.gaierror)}
         steps.append(step)
         for cookie in (step["headers"].get_all("Set-Cookie") or []) if step["headers"] else []:
             name, _, value = cookie.split(";")[0].partition("=")
@@ -144,19 +165,28 @@ def follow(url, timeout=15):
         target = step["headers"].get("Location") if step["status"] in (301, 302, 303, 307, 308) else None
         if not target:
             return steps
-        url = urljoin(url, target)
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        try:
+            # Header text arrives as latin-1; addresses with accents are usually sent as UTF-8.
+            target = target.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            pass
+        try:
+            url = urljoin(url, target)
+            parts = urlsplit(url)
+            usable = parts.scheme in ("http", "https") and parts.hostname
+        except ValueError:
+            usable = False
+        if not usable:
             step["error"] = "forwards to an address that is not a web page"
             return steps
         url = urlunsplit(parts._replace(fragment="", path=parts.path or "/"))
 
 
-class _Page(HTMLParser):
+class _Page(Parser):
     SKIP = {"script", "style", "pre", "code", "textarea", "template"}
 
     def __init__(self):
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.text, self.title, self.generators, self.insecure = [], "", [], []
         self.skipping, self.in_title = [], False
 
@@ -177,8 +207,8 @@ class _Page(HTMLParser):
 
     def handle_endtag(self, tag):
         self.in_title = False
-        if self.skipping and self.skipping[-1] == tag:
-            self.skipping.pop()
+        if tag in self.skipping:            # also closes tags left open inside this one
+            del self.skipping[len(self.skipping) - 1 - self.skipping[::-1].index(tag):]
 
     def handle_data(self, data):
         if self.in_title:
@@ -211,10 +241,16 @@ def report_errors(report, step, page):
                    f'The page {"shows" if real else "mentions"}: "{m.group(0)}"',
                    (meaning + note) if real else "The page is long, so this may be an article about the error.",
                    next_step if real else "Open the page and look.")
-    errors = PHP_ERROR.findall(text)
+    errors = list(PHP_ERROR.finditer(text))
     for fatal in (True, False):
-        group = [e for e in errors if (e[0] in FATAL) == fatal]
-        if group:
+        matches = [m for m in errors if (m.group(1) in FATAL) == fatal]
+        group = [m.groups() for m in matches]
+        # A fatal error stops the page. With a lot of text after it, it is probably quoted.
+        if fatal and group and status < 500 and len(text) - matches[-1].end() > 1500:
+            found = True
+            report.add(LOOK, "php_quoted", "The page contains the text of a fatal PHP error, and goes on after it",
+                       "This may be an article about the error.", "Open the page and look.")
+        elif group:
             found = True
             report.add(PROBLEM if fatal else LOOK, "php_fatal" if fatal else "php_warning",
                        "A fatal PHP error is printed on the page" if fatal
@@ -230,20 +266,37 @@ def report_errors(report, step, page):
     return found
 
 
-def report_status(report, step, found_error):
+def report_status(report, step, found_error, others=()):
     status = step["status"]
     challenge = "cf-mitigated" in step["headers"] or re.search(r"<title>Just a moment", step["body"])
-    if step["error"]:
+    if step.get("loop"):
+        report.add(PROBLEM, "forward_loop", "The address forwards in a circle, so the page never opens",
+                   "Browsers show \"too many redirects\".", "Compare the site address in WordPress, the https setting of "
+                   "the hosting panel or Cloudflare, and the forwards in .htaccess. Two of them disagree.")
+    elif step["error"] and others:
+        report.add(PROBLEM, "unreachable", "The page could not be opened at this address",
+                   f"{step['url']}: {step['error']}", "It does open at " + ", ".join(others) + ". See below.")
+    elif step["error"]:
         report.add(PROBLEM, "unreachable", "The page could not be opened", f"{step['url']}: {step['error']}",
                    "Check that the domain is paid, that its DNS points to the host, and that the host is running.")
     elif challenge or status in (401, 403, 429):
         report.add(LOOK, "refused", f"The server refused this check (status {status})",
                    "A firewall or password may block tools and still let visitors in.", "Open the page in a browser.")
+    elif status >= 400 and found_error:
+        report.add(INFO, "bad_status", f"The server answers with status {status}", "It belongs to the error above.")
+    elif status >= 500:
+        report.add(PROBLEM, "bad_status", f"The server answers with status {status}",
+                   "The server failed and the page does not say why.",
+                   "Read the PHP error log of the host. For WordPress, the inside check does that.")
     elif status >= 400:
         report.add(PROBLEM, "bad_status", f"The server answers with status {status}",
-                   "500 to 599 means the server failed. 404 means the page was not found.")
+                   "404 means the page was not found.", "Check the address, and that the home page still exists.")
     elif not found_error:
         report.add(OK, "status", f"The page opens (status {status}) and shows no known error text")
+
+
+# Endings such as .co.uk or .com.mx, where the site's own name is the third part from the end.
+SECOND_LEVEL = {"ac", "co", "com", "edu", "gob", "gov", "gub", "ltd", "me", "ne", "net", "nom", "or", "org", "plc"}
 
 
 def _addresses(parts):
@@ -260,13 +313,13 @@ def _addresses(parts):
         return []
     hosts = [host]
     # shop.example.org has no www partner; example.org and example.co.uk do.
-    if host != bare or len(labels) == 2 or (len(labels) == 3 and len(labels[1]) <= 3):
+    if host != bare or len(labels) == 2 or (len(labels) == 3 and labels[1] in SECOND_LEVEL):
         hosts.append(bare if host != bare else "www." + bare)
     return [(s, h) for h in hosts for s in ("https", "http")]
 
 
 def _same_site(a, b):
-    a, b = (h[4:] if h.startswith("www.") else h for h in (a, b))
+    a, b = (h[4:] if h.startswith("www.") else h for h in map(ascii_host, (a, b)))
     return a == b or a.endswith("." + b) or b.endswith("." + a)
 
 
@@ -292,7 +345,8 @@ def check(url, timeout=15, now=None):
     steps = routes.get((parts.scheme, parts.hostname)) or follow(url, timeout)
     last = steps[-1]
     page = read_page(last["body"])
-    report_status(report, last, report_errors(report, last, page))
+    others = [f"{s}://{h}" for (s, h), r in routes.items() if not r[-1]["error"] and 200 <= r[-1]["status"] < 400]
+    report_status(report, last, report_errors(report, last, page), others)
     if len(steps) > 1:
         report.add(LOOK if len(steps) > 3 else INFO, "forwards", f"The address forwards {len(steps) - 1} time(s)", _show(steps),
                    "Forward straight to the final address." if len(steps) > 3 else "")
@@ -301,12 +355,13 @@ def check(url, timeout=15, now=None):
                    "Fine if you set it up. If not, the site may have been tampered with.")
 
     secure = list(dict.fromkeys(h for _, h in routes)) or ([parts.hostname] if parts.scheme == "https" else [])
+    end = urlsplit(last["url"])
+    if last["url"].startswith("https") and end.port in (None, 443) and end.hostname not in secure and secure:
+        secure.append(end.hostname)         # visitors land here, so its certificate counts too
     for host in secure:
-        if any(s["error"] for s in routes.get(("https", host), ())) and any(
-                "getaddrinfo" in s["error"] or "nodename" in s["error"] or "not known" in s["error"]
-                for s in routes["https", host]):
-            continue        # the name does not exist; reported below
-        report_certificate(report, host, certificate(host, parts.port if not routes else 443, timeout), now)
+        if routes.get(("https", host), [{}])[0].get("no_name") or last.get("no_name") and host == end.hostname:
+            continue        # the name does not exist; reported elsewhere
+        report_certificate(report, host, certificate(host, parts.port if not routes and host == parts.hostname else 443, timeout), now)
     if not secure:
         report.skip("The certificate, because the address given is http on its own port or number.")
 

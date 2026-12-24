@@ -2,6 +2,7 @@ import gzip
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -61,6 +62,30 @@ class Pages(Base):
         self.assertEqual(self.hidden('<a href="//a.example"></a><a href="//b.example"><img src=x></a>'),
                          [["no text to click"], []])
 
+    def test_icon_links_are_not_hidden(self):
+        for inner in ('<i class="fab fa-x"></i>', '<span class="icon"></span>', "<svg></svg>"):
+            with self.subTest(inner):
+                self.assertEqual(self.hidden(f'<a href="//a.example">{inner}</a>'), [[]])
+        self.assertEqual(self.hidden('<a href="//a.example" aria-label="Our page"></a>'), [[]])
+
+    def test_elements_without_a_closing_tag(self):
+        for markup in ('<p style="display:none">x<p><a href="//a.example">x</a>',
+                       '<ul><li style="display:none">x<li><a href="//a.example">x</a></ul>',
+                       '<table><tr style="display:none"><td>x<tr><td><a href="//a.example">x</a></table>'):
+            with self.subTest(markup):
+                self.assertEqual(self.hidden(markup), [[]])
+        self.assertTrue(self.hidden('<ul><li style="display:none"><ul><li><a href="//a.example">x</a></ul></ul>')[0])
+
+    def test_odd_markup(self):
+        self.assertEqual(self.hidden('<![foo bar]><a href="//a.example">x</a>'), [[]])
+
+    def test_changed_own_address_is_shown(self):
+        page = '<link rel="canonical" href="https://spam.example/"><a href="https://spam.example/x">x</a>'
+        r = self.check(page, own=["me.example"])
+        self.assertIn("spam.example", find(r, "own_address_foreign")["title"])
+        self.assertIsNotNone(find(r, "outside_links"))
+        self.assertIn("If that is not your domain", find(self.check(page), "own_domain")["detail"])
+
     def test_other_kinds(self):
         kinds = {x["kind"] for x in links.scan_html(
             '<script src="//a.example/x.js"></script><iframe src="https://b.example"></iframe>'
@@ -94,6 +119,17 @@ class Dumps(Base):
         self.assertIn('Home page: page 31, "Welcome"', find(r, "settings")["items"])
         self.assertEqual(find(r, "administrators")["items"], ["owner", "support-x"])
         self.assertEqual(find(r, "tasks")["items"], ["refresh_promo"])
+
+    def test_two_sites_in_one_database(self):
+        r = self.check(DUMP + DUMP.replace("wp_", "old_").replace("Changed by a stranger", "Second site"), "dump.sql")
+        titles = [i for f in r.findings if f["code"] == "settings" for i in f["items"] if i.startswith("Site title")]
+        self.assertEqual(titles, ["Site title: Changed by a stranger", "Site title: Second site"])
+
+    def test_many_hidden_links_take_little_time(self):
+        rows = ",".join(f"({n},'<a style=\"display:none\" href=\"https://s{n}.example\">x</a>')" for n in range(20000))
+        start = time.monotonic()
+        self.check(f"INSERT INTO `wp_posts` (`ID`,`post_content`) VALUES {rows};\n", "d.sql", own=["me.example"])
+        self.assertLess(time.monotonic() - start, 20)
 
     def test_gzip(self):
         path = self.dir / "dump.sql.gz"

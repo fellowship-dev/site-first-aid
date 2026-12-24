@@ -16,7 +16,8 @@ MESSAGES = [
     ("composer_platform", r"Composer detected issues in your platform",
      "A plugin or theme needs a different PHP version than the one the server runs.",
      "The inside check shows which one."),
-    ("critical", r"There has been a critical error on (?:this|your) website|Ha habido un error cr[ií]tico en (?:esta|tu|su) web",
+    ("critical", r"There has been a critical error on (?:this|your) website|The site is experiencing technical difficulties"
+                 r"|(?:Ha habido|Hubo|Se ha producido) un error cr[ií]tico en (?:esta|este|tu|su|el|la) (?:p[aá]gina|sitio|web)",
      "WordPress stopped on a fatal PHP error and hides the details.",
      "Read wp-content/debug.log or error_log. The inside check does that."),
 ]
@@ -33,6 +34,17 @@ ADDED = {"array_is_list": "8.1", "enum_exists": "8.1", "str_contains": "8.0", "s
          "array_find": "8.4", "array_any": "8.4", "array_key_first": "7.3", "is_countable": "7.3"}
 
 
+# Parts of PHP itself that a host can leave out. Missing ones are no fault of the plugin's files.
+PARTS = [(r"mysqli(?:_\w+)?", "mysqli"), (r"mb_\w+", "mbstring"), (r"curl_\w+", "curl"), (r"image(?:create|jpeg|png|webp|copy|scale)\w*", "gd"),
+         (r"simplexml_\w+|SimpleXMLElement", "simplexml"), (r"DOMDocument|XMLReader|XMLWriter", "dom/xml"),
+         (r"ZipArchive", "zip"), (r"Imagick\w*", "imagick"), (r"SoapClient", "soap"), (r"iconv\w*", "iconv"),
+         (r"ctype_\w+", "ctype"), (r"NumberFormatter|Collator|IntlDateFormatter", "intl"), (r"PDO", "pdo")]
+
+
+def missing_part(name):
+    return next((part for pattern, part in PARTS if re.fullmatch(pattern, name, re.I)), "")
+
+
 def explain(message):
     """One plain sentence about a PHP error message, or an empty string."""
     m = re.search(r"undefined function (?:[\w\\]*\\)?(\w+)\(", message)
@@ -42,9 +54,12 @@ def explain(message):
             return f"The code uses {name}(), which PHP {REMOVED[name]} removed. The code is older than the server's PHP."
         if name in ADDED:
             return f"The code uses {name}(), which exists only from PHP {ADDED[name]} on."
-        if name.startswith("mysqli_"):
-            return "PHP runs without its MySQL part (mysqli). Switch it on in the hosting panel."
+        if missing_part(name):
+            return f"PHP runs without its {missing_part(name)} extension. Switch it on in the hosting panel."
         return "The code calls a function that is not loaded. Often another plugin is switched off, or files are missing."
+    m = re.search(r"Class [\"']\\?(\w+)[\"'] not found", message)
+    if m and missing_part(m.group(1)):
+        return f"PHP runs without its {missing_part(m.group(1))} extension. Switch it on in the hosting panel."
     for pattern, text in (
         (r"Allowed memory size", "PHP ran out of memory."),
         (r"Composer detected issues|require a PHP version", "The code needs a different PHP version than the server runs."),

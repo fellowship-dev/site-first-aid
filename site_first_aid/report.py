@@ -12,7 +12,8 @@ MAX_ITEMS = 15
 def clean(value, limit=400):
     """Make text from a site or log safe to print: no terminal or direction codes."""
     text = "".join(" " if c in "\r\n\t" else c for c in str(value))
-    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
+    # Cs: file names that are not valid text. They cannot be printed as they are.
+    text = "".join("?" if unicodedata.category(c) == "Cs" else c for c in text if unicodedata.category(c) not in ("Cc", "Cf"))
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 3] + "..."
 

@@ -16,8 +16,8 @@ from .symptoms import FATAL, explain
 
 UTC = dt.timezone.utc
 API = "https://api.wordpress.org/core/checksums/1.0/"
-PHP_NAME = re.compile(r"\.(php\d?|phtml|phar|pht)$", re.I)
-CODE_NAME = re.compile(r"(\.(php\d?|phtml|phar|pht|js|ini)|\.htaccess)$", re.I)
+PHP_NAME = re.compile(r"\.(php\d*|phtml|phar|pht)$", re.I)
+CODE_NAME = re.compile(r"(\.(php\d*|phtml|phar|pht|js|ini)|\.htaccess)$", re.I)
 LOG_TAIL = 8_000_000
 MANY = 20           # this many wrong core files points to an update, not to one edited file
 
@@ -35,15 +35,28 @@ def version(text):
     return tuple(numbers + [0] * (3 - len(numbers))) if numbers else None
 
 
+def too_old(php, needs):
+    """Compare only as far as the version was given: "8.1" may well be 8.1.27."""
+    given = [int(n) for n in php.split(".")]
+    return bool(version(needs)) and tuple(given) < version(needs)[:len(given)]
+
+
 def without_comments(php):
     """Drop PHP comments but leave strings alone, so that commented-out settings do not count."""
-    return re.sub(r"('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")|/\*.*?\*/|(?://|#)[^\n]*",
+    return re.sub(r"('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")|/\*.*?\*/|(?://|#)(?:(?!\?>)[^\n])*",
                   lambda m: m.group(1) or "", php, flags=re.S)
 
 
-def files_under(folder):
-    """Every regular file: (path, relative path, stat). Links are not followed."""
-    for base, dirs, names in os.walk(folder):
+def files_under(folder, unread=None):
+    """Every regular file: (path, relative path, stat). Links are not followed.
+
+    Folders that cannot be opened are added to the list "unread".
+    """
+    def failed(error):
+        if unread is not None:
+            unread.append(str(error.filename))
+
+    for base, dirs, names in os.walk(folder, onerror=failed):
         dirs.sort()
         for name in sorted(names):
             path = Path(base, name)
@@ -57,7 +70,10 @@ def files_under(folder):
 
 # ---------- error logs ----------
 
-_ENTRY = re.compile(r"^\[(?P<when>[^\]]+)\]", re.M)
+# PHP and Apache put the time in brackets, nginx does not, and some logs have none.
+_ENTRY = re.compile(r"^(?:\[(?P<when>[^\]]+)\]|(?P<nginx>\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)|(?=(?:PHP )?(?:" + "|".join(FATAL) + "):))",
+                    re.M)
+SERVER_TIME = dt.timezone(dt.timedelta(0), "server time")      # Apache and nginx do not name their zone
 _KIND = re.compile(r"(?:PHP )?(" + "|".join(FATAL) + r"):\s+(.*)", re.S)
 _PLACE = re.compile(r" in (\S.*?\.php\S*?)(?::| on line )(\d+)")
 _OWNER = re.compile(r"wp-content[/\\](plugins|themes|mu-plugins)[/\\]([^/\\\s:'\"()]+)")
@@ -80,8 +96,8 @@ def _when(text):
         return _parse(m.group(1), "%d-%b-%Y %H:%M:%S", zone)
     m = re.match(r"\w{3} (\w{3} \d\d \d\d:\d\d:\d\d)(?:\.\d+)? (\d{4})", text)
     if m:
-        return _parse(" ".join(m.groups()), "%b %d %H:%M:%S %Y", UTC)
-    return None
+        return _parse(" ".join(m.groups()), "%b %d %H:%M:%S %Y", SERVER_TIME)
+    return _parse(text, "%Y/%m/%d %H:%M:%S", SERVER_TIME)
 
 
 def _short(text):
@@ -90,9 +106,11 @@ def _short(text):
 
 
 def fatal_errors(text):
-    starts = [m.start() for m in _ENTRY.finditer(text)] or [0]
+    starts, when = [m.start() for m in _ENTRY.finditer(text)] or [0], None
     for start, end in zip(starts, starts[1:] + [len(text)]):
         entry = text[start:end]
+        head = _ENTRY.match(entry)
+        when = head and _when(head.group("when") or head.group("nginx") or "") or when
         m = _KIND.search(entry)
         if not m:
             continue
@@ -105,8 +123,7 @@ def fatal_errors(text):
         owner, sure = _OWNER.search(where) or _OWNER.search(message), True
         if not owner:
             owner, sure = _OWNER.search(trace), False
-        head = _ENTRY.match(entry)
-        yield {"when": _when(head.group("when")) if head else None,
+        yield {"when": when,
                "message": clean(_short(message[:place.start()] if place else message), 500),
                "file": _short(where), "line": place.group(2) if place else "",
                "kind": owner.group(1) if owner else "", "name": owner.group(2) if owner else "", "sure": sure}
@@ -201,10 +218,10 @@ def check_error(report, root, config, logs, installed, php, now):
         if memory or not last["sure"]:
             title = f"The last fatal error happened while the {label} was running"
     else:
-        title = "The last fatal error is not in a plugin or theme file"
+        title = "The last fatal error does not name a plugin or theme"
     detail = [explain(last["message"])]
     needs = version(known["php"]) if known else None
-    mismatch = needs and php and version(php) < needs
+    mismatch = needs and php and too_old(php, known["php"])
     if mismatch:
         detail.append(f"It needs PHP {known['php']} or newer and the site runs {php}.")
     if memory:
@@ -225,7 +242,7 @@ def check_error(report, root, config, logs, installed, php, now):
         step = f"Make a backup. Renaming wp-content/{last['kind']}/{last['name']} switches it off and shows whether " \
                "the site comes back. Then update it or put back a clean copy."
     else:
-        step = "Compare the core files (see below)."
+        step = "Compare the core files (see below), and look at the file named here."
     place = f"{last['file']}, line {last['line']}" if last["file"] else ""
     report.add(PROBLEM if age <= 7 else LOOK, "fatal_error", title, " ".join(d for d in detail if d), step,
                [x for x in (last["message"], place) if x])
@@ -244,8 +261,8 @@ def check_php(report, installed, core, php):
         report.skip("PHP version needs. Pass --php with the version shown in the hosting panel.")
         return
     wrong = [f"{i['title']} {i['version']} ({kind}/{name}) needs PHP {i['php']}"
-             for (kind, name), i in installed.items() if version(i["php"]) and version(i["php"]) > version(php)]
-    if version(core["php"]) and version(core["php"]) > version(php):
+             for (kind, name), i in installed.items() if too_old(php, i["php"])]
+    if too_old(php, core["php"]):
         wrong.insert(0, f"WordPress {core['version']} itself needs PHP {core['php']}")
     if wrong:
         report.add(LOOK, "php_version", f"PHP {php} is too old for {len(wrong)} installed part(s)",
@@ -268,7 +285,10 @@ def check_maintenance(report, root, now):
                    "The .maintenance file has no fixed time, so WordPress never lets it run out.", step)
         return True
     minutes = (now.timestamp() - int(m.group(1))) / 60
-    if minutes < 10:
+    if minutes < -10:
+        report.add(PROBLEM, "maintenance", "The site is locked in maintenance mode",
+                   "The time in the .maintenance file lies in the future.", step)
+    elif minutes < 10:
         report.add(PROBLEM, "maintenance", "The site is in maintenance mode right now",
                    "An update is running or has just stopped. WordPress ignores the file after 10 minutes.",
                    "Wait 10 minutes and look again. " + step)
@@ -284,7 +304,7 @@ def _age(minutes):
         else f"{int(minutes / 1440)} days"
 
 
-def check_memory(report, root, config, last):
+def check_memory(report, root, config, last, now):
     found = [f"wp-config.php: {name} {value}" for name, value in
              re.findall(r"define\(\s*['\"](WP_(?:MAX_)?MEMORY_LIMIT)['\"]\s*,\s*['\"]?(\w+)", config)]
     for name in (".user.ini", "php.ini", ".htaccess"):
@@ -292,10 +312,14 @@ def check_memory(report, root, config, last):
             found.append(f"{name}: memory_limit {value}")
     m = re.search(r"Allowed memory size of (\d+)", last["message"]) if last else None
     if m:
-        report.add(PROBLEM, "memory", f"PHP ran out of memory at {int(m.group(1)) // 1048576} MB",
+        size = int(m.group(1)) // 1048576
+        old = last["when"] and (now - last["when"]).days > 7
+        report.add(LOOK if old else PROBLEM, "memory", f"PHP ran out of memory at {size} MB",
                    "Limits set in this folder:" if found else "No limit is set in this folder.",
                    "Set WP_MEMORY_LIMIT to 256M in wp-config.php. If that changes nothing, the host blocks it: set "
-                   "memory_limit in the hosting panel or in .user.ini.", found)
+                   "memory_limit in the hosting panel or in .user.ini." if size < 256 else
+                   "This is already a high limit, so more memory is unlikely to be the answer. Look for the plugin, "
+                   "import or endless loop that uses it.", found)
     else:
         report.add(INFO, "memory", "Memory limits set in this folder" if found else
                    "No memory limit is set in this folder, so the host's own value applies", items=found)
@@ -314,7 +338,7 @@ def official_checksums(wp_version, locale):
 
 
 def md5(path):
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)       # the list from WordPress is MD5
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
@@ -335,8 +359,11 @@ def check_core(report, root, core, interrupted, offline, checksums):
         return
     exact = True
     if checksums:
-        data = json.loads(read(checksums, 20_000_000) or "{}")
-        sums = data.get("checksums", data)
+        try:
+            data = json.loads(read(checksums, 20_000_000))
+        except ValueError:
+            raise ValueError(f"{checksums} is not a JSON file") from None
+        sums = data.get("checksums", data) if isinstance(data, dict) else None
     elif offline:
         report.skip("Core files against the official list (--offline).")
         return
@@ -368,7 +395,8 @@ def check_core(report, root, core, interrupted, offline, checksums):
     # These text files do not run. Owners and hosts delete them on purpose.
     missing = [n for n in missing if n not in ("readme.html", "license.txt", "wp-config-sample.php")]
     extra = [f"{d}/{rel}" for d in ("wp-admin", "wp-includes") if (root / d).is_dir()
-             for _, rel, _ in files_under(root / d) if f"{d}/{rel}" not in sums and not rel.endswith("error_log")]
+             for _, rel, _ in files_under(root / d)
+             if f"{d}/{rel}" not in sums and rel.rsplit("/", 1)[-1] not in ("error_log", ".DS_Store", "Thumbs.db")]
     items = [f"changed: {n}" for n in changed] + [f"missing: {n}" for n in missing] + [f"not official: {n}" for n in extra]
     counts = f"version.php says {core['version']}. Core files that differ from it: {len(changed)}. " \
              f"Missing: {len(missing)}. Not part of it: {len(extra)}."
@@ -379,7 +407,12 @@ def check_core(report, root, core, interrupted, offline, checksums):
     if len(changed) + len(missing) >= MANY or other_version or (interrupted and changed + missing):
         report.add(PROBLEM, "half_update", "The WordPress files are a mix of versions", counts +
                    " This is what a half-finished update looks like. "
-                   "Files marked \"not official\" deserve a closer look.", "Keep a copy for review. " + replace, items)
+                   "It can also hide a break-in: read the changed files if there are only a few, and every file marked "
+                   "\"not official\".", "Keep a copy for review. " + replace, items)
+    elif missing and not changed and not extra:
+        report.add(PROBLEM, "core_files", f"{len(missing)} core file(s) are missing", counts +
+                   " An upload or update may have stopped halfway. Some owners delete xmlrpc.php or "
+                   "wp-admin/install.php on purpose.", replace, items)
     elif items:
         report.add(PROBLEM, "core_files", f"{len(items)} core file(s) are not as WordPress published them", counts +
                    " Nobody should edit these files, so treat this as a possible break-in.",
@@ -393,21 +426,41 @@ def check_core(report, root, core, interrupted, offline, checksums):
                    "They may belong to the host or to an old tool. Open them before removing anything.", items=root_php)
 
 
+def check_front_page(report, root):
+    found = [n for n in ("index.html", "index.htm", "default.html", "default.htm", "home.html") if (root / n).is_file()]
+    if found and (root / "index.php").is_file():
+        report.add(LOOK, "static_front_page", "A plain HTML page lies next to WordPress's index.php",
+                   "Many servers show it instead of WordPress. It can be a host's \"coming soon\" page, or a page left by "
+                   "an intruder.", "Open it in a text editor. If it is not yours, keep a copy and move it away.", found)
+
+
 def does_nothing(php):
     return not re.sub(r"<\?(php)?|\?>|\s", "", without_comments(php))
+
+
+def has_php(path):
+    """Look at the start and the end, where code is usually added to a picture."""
+    with open(path, "rb") as f:
+        start = f.read(65536)
+        f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
+        return b"<?php" in (start + b"\n" + f.read()).lower()
 
 
 def check_uploads(report, root):
     base = root / "wp-content/uploads"
     if not base.is_dir():
         return
-    found, unread = [], 0
-    for path, rel, info in files_under(base):
+    found, unread = [], []
+    for path, rel, info in files_under(base, unread):
         name = "wp-content/uploads/" + rel
-        if PHP_NAME.search(rel):
+        if not os.access(path, os.R_OK):
+            unread.append(name)
+            if PHP_NAME.search(rel):
+                found.append(f"{name} ({info.st_size} bytes, not readable)")
+        elif PHP_NAME.search(rel):
             if info.st_size > 4096 or not does_nothing(read(path)):
                 found.append(f"{name} ({info.st_size} bytes)")
-        elif re.search(r"\.(jpe?g|png|gif|ico|webp|svg|txt)$", rel, re.I) and "<?php" in read(path, 65536):
+        elif re.search(r"\.(jpe?g|png|gif|ico|webp|svg|txt)$", rel, re.I) and has_php(path):
             found.append(f"{name} (PHP code inside a file that is not PHP)")
         elif rel.endswith(".htaccess") and re.search(r"(AddHandler|AddType|SetHandler)[^\n]*php", read(path), re.I):
             found.append(f"{name} (makes the server run other files as PHP)")
@@ -416,8 +469,10 @@ def check_uploads(report, root):
                    "This folder is for pictures and documents. A few plugins keep harmless PHP here, but it is also the "
                    "usual place for a back door.", "Do not open them in a browser. Copy them for review, then find out "
                    "who made them.", found)
-    else:
+    elif not unread:
         report.add(OK, "php_in_uploads", "No PHP code found in the uploads folder")
+    if unread:
+        report.skip(f"{len(unread)} file(s) or folder(s) in uploads that this user may not read, such as {unread[0]}.")
     rules = without_hash(read(base / ".htaccess"))
     if not re.search(r"engine\s+off", rules, re.I) and not (
             "php" in rules and re.search(r"denied|deny from all|\[[^\]]*F", rules, re.I)):
@@ -501,8 +556,11 @@ def check(folder, php=None, days=7, logs=(), offline=False, checksums=None, clea
         raise ValueError(f"{folder} is not a folder")
     if not any((root / n).exists() for n in ("wp-includes", "wp-content", "wp-admin")):
         raise ValueError(f"{folder} does not look like WordPress (no wp-content, wp-admin or wp-includes)")
-    if php and not version(php):
-        raise ValueError("--php needs a version such as 8.3")
+    if php:
+        m = re.fullmatch(r"(?:php[ -]?)?([4-9]\.\d{1,2}(?:\.\d+)?)", php.strip(), re.I)
+        if not m:
+            raise ValueError("--php needs a version such as 8.3")
+        php = m.group(1)
     for path in list(logs) + ([checksums] if checksums else []):
         if not Path(path).is_file():
             raise ValueError(f"{path} is not a file")
@@ -520,12 +578,17 @@ def check(folder, php=None, days=7, logs=(), offline=False, checksums=None, clea
     if not config_path.is_file():
         config_path = root.resolve().parent / "wp-config.php"      # WordPress allows this place too
     config = without_comments(read(config_path))
+    if not config_path.is_file():
+        report.add(LOOK, "no_config", "wp-config.php is not here",
+                   "Without it WordPress shows its installation page. A copy made without the file does no harm.",
+                   "Look for it on the server and in the backup.")
     installed = extensions(root)
 
     last = check_error(report, root, config, logs, installed, php, now)
     check_php(report, installed, core, php)
     interrupted = check_maintenance(report, root, now)
-    check_memory(report, root, config, last)
+    check_memory(report, root, config, last, now)
+    check_front_page(report, root)
     check_core(report, root, core, interrupted, offline, checksums)
     check_uploads(report, root)
     check_recent(report, root, now, days)

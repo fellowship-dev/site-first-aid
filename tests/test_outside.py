@@ -1,4 +1,5 @@
 import datetime as dt
+import gzip
 import shutil
 import ssl
 import subprocess
@@ -30,6 +31,10 @@ PAGES = {
     "/cut": (200, LONG + "<p>There has been a critical error on this website.</p>"),
     "/blank": (200, ""),
     "/refused": (403, "no"),
+    "/quoted": (200, "<p>Fatal error: Uncaught Error: x in /srv/a.php on line 3</p>" + LONG),
+    "/open-tag": (200, "<pre><code>x</pre><p>There has been a critical error on this website.</p>"),
+    "/odd-markup": (200, "<p>x</p><![foo bar]><p>There has been a critical error on this website.</p>"),
+    "/empty500": (500, ""),
 }
 
 
@@ -46,6 +51,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.forward("/cookie", "seen=1; Path=/")
         if self.path == "/file":
             return self.forward("file:///etc/hosts")
+        if self.path == "/bad":
+            return self.forward("http://[broken/")
+        if self.path == "/latin":
+            return self.raw("<meta charset='iso-8859-1'><p>Hubo un error crítico en este sitio web.</p>".encode("latin-1"))
+        if self.path == "/gzip":
+            return self.raw(gzip.compress(b"<p>Error establishing a database connection</p>"), "gzip")
         self.page(*PAGES.get(self.path, (404, "nothing")))
 
     def forward(self, to, cookie=None):
@@ -55,6 +66,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def raw(self, body, encoding=None):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def page(self, status, text):
         body = text.encode()
@@ -99,12 +119,19 @@ class Pages(unittest.TestCase):
                 ("/fatal", "php_fatal", "problem"), ("/article", "error_critical", "look"),
                 ("/cut", "error_critical", "problem"), ("/blank", "blank_page", "problem"),
                 ("/refused", "refused", "look"), ("/none", "bad_status", "problem"),
-                ("/loop", "unreachable", "problem"), ("/file", "unreachable", "problem"), ("/cookie", "status", "ok")):
+                ("/loop", "forward_loop", "problem"), ("/bad", "unreachable", "problem"),
+                ("/quoted", "php_quoted", "look"), ("/latin", "error_critical", "problem"),
+                ("/gzip", "error_database", "problem"), ("/open-tag", "error_critical", "problem"),
+                ("/odd-markup", "error_critical", "problem"), ("/empty500", "bad_status", "problem"), ("/file", "unreachable", "problem"), ("/cookie", "status", "ok")):
             with self.subTest(path=path, code=code):
                 self.assertEqual(self.codes(path).get(code), level)
 
     def test_code_sample_is_not_an_error(self):
         self.assertNotIn("php_fatal", self.codes("/article"))
+
+    def test_one_fault_counts_once(self):
+        self.codes("/db")
+        self.assertEqual(self.report.count("problem"), 1)
 
     def test_generator(self):
         self.codes("/broken")
@@ -132,7 +159,8 @@ class Addresses(unittest.TestCase):
             return {"url": url, "status": status, "headers": Headers({"Location": to} if to else {}), "body": body, "error": ""}
         good = {"error": "", "code": 0, "until": NOW + dt.timedelta(days=60)}
         with mock.patch.object(outside, "fetch", fetch), mock.patch.object(outside, "certificate", return_value=good):
-            return outside.check("https://posada.example", now=NOW).codes()
+            self.report = outside.check("https://posada.example", now=NOW)
+        return self.report.codes()
 
     def test_all_to_one(self):
         home = "https://posada.example/"
@@ -158,12 +186,30 @@ class Addresses(unittest.TestCase):
             dict.fromkeys(("https://posada.example", "http://posada.example", "https://www.posada.example",
                            "http://www.posada.example"), ok), '<p>x</p><img src="http://posada.example/a.jpg">'))
 
+    def test_other_spelling_is_offered_when_this_one_fails(self):
+        ok, bad = (200, None), (0, None)
+        with mock.patch.object(outside, "report_certificate"):
+            self.run_with({"https://posada.example": bad, "http://posada.example": ok,
+                           "https://www.posada.example": bad, "http://www.posada.example": ok})
+        self.assertIn("http://posada.example", next(f for f in self.report.findings if f["code"] == "unreachable")["next"])
+
+    def test_accents_are_not_another_domain(self):
+        self.assertTrue(outside._same_site("müller.example", "www.xn--mller-kva.example"))
+
+    def test_certificate_of_the_last_address_is_checked(self):
+        other = "https://posada-new.example/"
+        self.run_with({"https://posada.example": (301, other), "http://posada.example": (301, other),
+                       "https://www.posada.example": (301, other), "http://www.posada.example": (301, other),
+                       "https://posada-new.example": (200, None)})
+        self.assertIn("certificate of posada-new.example", self.report.as_text())
+
     def test_which_names_get_a_www_partner(self):
         def hosts(url):
             return {h for _, h in outside._addresses(urlsplit(url))}
         self.assertEqual(hosts("https://a.example"), {"a.example", "www.a.example"})
         self.assertEqual(hosts("https://www.a.co.uk"), {"a.co.uk", "www.a.co.uk"})
         self.assertEqual(hosts("https://shop.posada.example"), {"shop.posada.example"})
+        self.assertEqual(hosts("https://shop.abc.example"), {"shop.abc.example"})
         self.assertEqual(hosts("http://127.0.0.1"), set())
 
 

@@ -1,8 +1,18 @@
 import argparse
+import math
+import os
 import sys
+import zlib
 
 from . import __version__, inside, links, outside
 from .report import PROBLEM
+
+
+def positive(text):
+    number = float(text)
+    if not 0 < number < math.inf:
+        raise argparse.ArgumentTypeError("give a number above 0")
+    return number
 
 
 def parser():
@@ -20,11 +30,11 @@ def parser():
 
     p = command("outside", "open one public address of a site you own, like a visitor")
     p.add_argument("url")
-    p.add_argument("--timeout", type=float, default=15, help="seconds to wait for each answer (default 15)")
+    p.add_argument("--timeout", type=positive, default=15, help="seconds to wait for each answer (default 15)")
     p = command("inside", "read a WordPress folder on the server, or a copy of it")
     p.add_argument("folder")
     p.add_argument("--php", help="PHP version of the website, from the hosting panel, for example 8.3")
-    p.add_argument("--days", type=float, default=7, help="how far back to list changed files (default 7)")
+    p.add_argument("--days", type=positive, default=7, help="how far back to list changed files (default 7)")
     p.add_argument("--log", action="append", default=[], help="an error log stored elsewhere (repeatable)")
     p.add_argument("--offline", action="store_true", help="do not ask api.wordpress.org for the official file list")
     p.add_argument("--checksums", help="use this saved answer from api.wordpress.org instead of asking")
@@ -48,8 +58,14 @@ def main(argv=None):
                                   checksums=args.checksums, clean_copies=args.clean_copy)
         else:
             report = links.check(args.files, args.own, args.allow)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, EOFError, zlib.error) as e:
         print(f"site-first-aid: {e}", file=sys.stderr)
         return 2
-    sys.stdout.write(report.as_json() + "\n" if args.json else report.as_text())
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")        # terminals without Unicode
+    try:
+        sys.stdout.write(report.as_json() + "\n" if args.json else report.as_text())
+        sys.stdout.flush()
+    except BrokenPipeError:                             # "| head" closed the pipe
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return 1 if report.count(PROBLEM) else 0

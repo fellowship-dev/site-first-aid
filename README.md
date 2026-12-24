@@ -5,7 +5,7 @@ Three read-only checks for a website that shows an error or may have been hacked
 | Command | Looks at | Finds |
 |---|---|---|
 | `outside` | one public address of your site | error text (also when the server answers "200 OK"), blank pages, certificate end date and name, forwards, differences between http, https, www and no www, files loaded without encryption, what the page says it is made with |
-| `inside` | a WordPress folder | the last fatal error and the plugin or theme behind it, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, PHP in uploads, recently changed files |
+| `inside` | a WordPress folder | the last fatal error and the plugin or theme behind it, PHP version needs, a leftover `.maintenance` file, memory limits, half-finished updates, changed core files, a plain HTML page in front of WordPress, PHP in uploads, recently changed files |
 | `links` | saved pages or a database dump | every link to another site, hidden ones first, and the place it sits in. For a dump also site title, home page, administrators and scheduled tasks |
 
 Needs Python 3.9 or newer and nothing else.
@@ -75,7 +75,7 @@ Result: 3 problems, 1 thing to look at
 
 PROBLEM  The last fatal error comes from the plugin "Demo Bookings" 3.2.0
          The code uses array_is_list(), which exists only from PHP 8.1 on. It
-         needs PHP 8.1 or newer and the site runs 7.4. Logged 2026-12-24 19:20
+         needs PHP 8.1 or newer and the site runs 7.4. Logged 2026-12-24 19:25
          UTC in debug.log, 1 time(s).
          - Uncaught Error: Call to undefined function array_is_list()
          - wp-content/plugins/demo-bookings/demo-bookings.php, line 27
@@ -114,7 +114,7 @@ NOTE     No rule here stops PHP from running in uploads
 
 NOTE     1 code file(s) with a date in the last 7 day(s)
          A hint only: updates change files too, and dates can be faked.
-         - 2026-12-23 22:20 UTC
+         - 2026-12-23 22:25 UTC
            wp-content/plugins/demo-bookings/demo-bookings.php
 
 OK       No maintenance file left behind
@@ -140,14 +140,15 @@ Result: 1 problem, 1 thing to look at
 
 PROBLEM  2 outside link(s) that visitors cannot see
          Search engines can still read them. This is how link spam is usually
-         placed.
+         placed. Closed menus, pop-ups and animations hide links too, so look
+         at the names first.
          - https://cheap-pills.example/buy | text "cheap pills" | hidden by
            moved off the page (left:-9999px) | page.html
          - https://casino-spam.example/ | text "casino" | hidden by height:0 |
            page.html
-         Next: Do not only delete these. Something put them there: check
-         administrators, scheduled tasks, plugins and theme files, or they can
-         come back.
+         Next: If they are spam, do not only delete them. Something put them
+         there: check administrators, scheduled tasks, plugins and theme
+         files, or they can come back.
 
 LOOK AT  Visible links or code from 1 other domain(s)
          Most sites have some. Look for names you do not recognise: a spam
@@ -155,6 +156,8 @@ LOOK AT  Visible links or code from 1 other domain(s)
          - https://loans-spam.example/fast | text "fast loans" | page.html
 
 NOTE     Own domain read from the file: posada.example
+         If that is not your domain, someone changed it, and links to it are
+         missing below.
          Next: Run again with --own yourdomain.example to be exact.
 
 NOTE     Links or code from widely used services
@@ -178,15 +181,16 @@ Result: 1 problem, 1 thing to look at
 
 PROBLEM  2 outside link(s) that visitors cannot see
          Search engines can still read them. This is how link spam is usually
-         placed.
+         placed. Closed menus, pop-ups and animations hide links too, so look
+         at the names first.
          - https://cheap-pills.example/buy | text "pills" | hidden by moved
            off the page (left:-9999px) | wp_posts row 12 (post, "Breakfast")
          - https://cheap-pills.example/buy | text "pills" | hidden by moved
            off the page (left:-9999px) | wp_posts row 13 (revision,
            "Breakfast")
-         Next: Do not only delete these. Something put them there: check
-         administrators, scheduled tasks, plugins and theme files, or they can
-         come back.
+         Next: If they are spam, do not only delete them. Something put them
+         there: check administrators, scheduled tasks, plugins and theme
+         files, or they can come back.
 
 LOOK AT  Visible links or code from 1 other domain(s)
          Most sites have some. Look for names you do not recognise: a spam
@@ -195,6 +199,8 @@ LOOK AT  Visible links or code from 1 other domain(s)
            (widget_text)
 
 NOTE     Own domain read from the file: posada.example
+         If that is not your domain, someone changed it, and links to it are
+         missing below.
          Next: Run again with --own yourdomain.example to be exact.
 
 NOTE     Read these settings and check that they are yours
